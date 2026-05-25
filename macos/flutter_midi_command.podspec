@@ -13,7 +13,9 @@ A new flutter plugin project.
   s.license          = { :file => '../LICENSE' }
   s.author           = { 'Invisible Wrench' => 'hello@invisiblewrench.com' }
   s.source           = { :path => '.' }
-  s.source_files     = 'Classes/**/*'
+  # ソースは SPM レイアウトに合わせて flutter_midi_command/Sources/flutter_midi_command/
+  # に移動済。CocoaPods 経由でも同じファイルをビルドする。
+  s.source_files     = 'flutter_midi_command/Sources/flutter_midi_command/**/*.swift'
   s.dependency 'FlutterMacOS'
 
   s.platform = :osx, '10.13'

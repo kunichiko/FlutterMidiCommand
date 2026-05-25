@@ -13,7 +13,10 @@ Pod::Spec.new do |s|
   s.license          = { :file => '../LICENSE' }
   s.author           = { 'Invisible Wrench ApS' => 'hello@invisiblewrench.com' }
   s.source           = { :path => '.' }
-  s.source_files = 'Classes/**/*'
+  # ソースは SPM レイアウトに合わせて flutter_midi_command/Sources/flutter_midi_command/
+  # に移動済 (旧 Classes/ ではない)。CocoaPods 経由でも同じファイルをビルドする。
+  s.source_files = 'flutter_midi_command/Sources/flutter_midi_command/**/*.{h,m,swift}'
+  s.public_header_files = 'flutter_midi_command/Sources/flutter_midi_command/include/flutter_midi_command/**/*.h'
   s.dependency 'Flutter'
   s.platform = :ios, '11.0'
 
