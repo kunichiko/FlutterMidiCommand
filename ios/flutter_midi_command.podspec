@@ -14,9 +14,8 @@ Pod::Spec.new do |s|
   s.author           = { 'Invisible Wrench ApS' => 'hello@invisiblewrench.com' }
   s.source           = { :path => '.' }
   # ソースは SPM レイアウトに合わせて flutter_midi_command/Sources/flutter_midi_command/
-  # に移動済 (旧 Classes/ ではない)。CocoaPods 経由でも同じファイルをビルドする。
-  s.source_files = 'flutter_midi_command/Sources/flutter_midi_command/**/*.{h,m,swift}'
-  s.public_header_files = 'flutter_midi_command/Sources/flutter_midi_command/include/flutter_midi_command/**/*.h'
+  # に移動済 (旧 Classes/ ではない)。Obj-C シムは撤去し pure Swift で完結。
+  s.source_files = 'flutter_midi_command/Sources/flutter_midi_command/**/*.swift'
   s.dependency 'Flutter'
   s.platform = :ios, '11.0'
 

@@ -34,7 +34,9 @@ flutter:
         package: com.invisiblewrench.fluttermidicommand
         pluginClass: FlutterMidiCommandPlugin
       ios:
-        pluginClass: FlutterMidiCommandPlugin
+        # Pure Swift で実装するため、Obj-C シム経由ではなく Swift クラスを直接登録する。
+        # SPM の mixed-language target が未対応である制約への対応 (macOS は元々この形)。
+        pluginClass: SwiftFlutterMidiCommandPlugin
       macos:
         pluginClass: SwiftFlutterMidiCommandPlugin
       linux:
