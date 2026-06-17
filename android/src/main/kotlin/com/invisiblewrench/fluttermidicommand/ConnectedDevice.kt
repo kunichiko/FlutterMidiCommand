@@ -3,7 +3,6 @@ package com.invisiblewrench.fluttermidicommand
 import android.bluetooth.BluetoothDevice
 import android.content.pm.ServiceInfo
 import android.media.midi.*
-import android.os.Handler
 import android.util.Log
 import io.flutter.plugin.common.MethodChannel.Result
 
@@ -46,10 +45,13 @@ class ConnectedDevice : Device {
 
 
 
-        Handler().postDelayed({
-            setupStreamHandler?.send("deviceConnected")
-            connectResult?.success(null)
-        }, 2500)
+        // Both openInputPort/openOutputPort are synchronous and the device is
+        // ready for I/O immediately. The original 2500ms delay here added a
+        // user-visible "tap → enter screen" latency for no observable benefit
+        // (the upstream monorepo restructure on `codex/restructure-...` also
+        // dropped it). Signal completion synchronously instead.
+        setupStreamHandler?.send("deviceConnected")
+        connectResult?.success(null)
     }
 
     override fun send(data: ByteArray, timestamp: Long?) {
