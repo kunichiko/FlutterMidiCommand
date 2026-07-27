@@ -62,10 +62,25 @@ public class SwiftFlutterMidiCommandPlugin: NSObject, CBCentralManagerDelegate, 
     // BLE
     var manager:CBCentralManager!
     var discoveredDevices:Set<CBPeripheral> = []
-    
-    
+
+
     var ongoingConnections = Dictionary<String, FlutterResult>()
-    
+
+    // --- BLE 接続タイムアウト / stale プルーニング (kunichiko fork 拡張) ---
+    // CoreBluetooth の connect() はタイムアウトが無く、電源 OFF のペリフェラルに
+    // 対して無期限に pending する (didConnect も didFailToConnect も来ない)。その間
+    // connectResult が返らず、Dart 側 connectToDevice の Future がハングする。
+    // deviceId ごとにタイマーを持ち、期限内に確立できなければ connect を諦めて失敗を返す。
+    var bleConnectTimeouts = Dictionary<String, DispatchWorkItem>()
+    let bleConnectTimeoutSeconds = 10.0
+    // 広告の最終受信時刻。電源 OFF で広告が途切れたデバイスを一覧から除くのに使う
+    // (CoreBluetooth には「消失」イベントが無いため lastSeen で判定する)。
+    var bleLastSeen = Dictionary<String, Date>()
+    let bleStaleSeconds = 6.0
+    // discoveredDevices / bleLastSeen は scan の delegate (background queue) と
+    // method channel (platform thread) の双方から触るため lock で保護する。
+    let bleLock = NSLock()
+
     
     let midiLog = OSLog(subsystem: "com.invisiblewrench.FlutterMidiCommand", category: "MIDI")
     
@@ -223,7 +238,10 @@ public class SwiftFlutterMidiCommandPlugin: NSObject, CBCentralManagerDelegate, 
                 manager.stopScan()
                 let serviceList = [CBUUID(string: "03B80E5A-EDE8-4B33-A751-6CE34EC4C700")]
                 manager.retrieveConnectedPeripherals(withServices: serviceList)
-                manager.scanForPeripherals(withServices: serviceList, options: nil)
+                // allowDuplicates=true にして広告のたびに didDiscover を発火させ、
+                // lastSeen を更新できるようにする (stale プルーニングの前提)。
+                // スキャンは一覧画面でのみ行うので消費電力の影響は限定的。
+                manager.scanForPeripherals(withServices: serviceList, options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
                 result(nil)
             } else {
                 print("BT not ready")
@@ -332,13 +350,42 @@ public class SwiftFlutterMidiCommandPlugin: NSObject, CBCentralManagerDelegate, 
         print("connect \(deviceId) \(type)")
         
         if type == "BLE" {
-            if let periph = discoveredDevices.filter({ (p) -> Bool in p.identifier.uuidString == deviceId }).first {
-                let device = ConnectedBLEDevice(id: deviceId, type: type, streamHandler: rxStreamHandler, result:ongoingConnections[deviceId], peripheral: periph, ports:ports)
+            bleLock.lock()
+            let periph = discoveredDevices.first(where: { $0.identifier.uuidString == deviceId })
+            bleLock.unlock()
+            if let periph = periph {
+                // ConnectedBLEDevice は成功時 res(nil) / 失敗時 res(FlutterError) を
+                // connectResult に返す。どちらも resolveBLEConnect に集約し、タイマー解除と
+                // 原 result の返却を一元化する (二重解決は ongoingConnections 除去で防ぐ)。
+                let wrapped: FlutterResult = { [weak self] r in
+                    self?.resolveBLEConnect(deviceId, error: r as? FlutterError)
+                }
+                let device = ConnectedBLEDevice(id: deviceId, type: type, streamHandler: rxStreamHandler, result: wrapped, peripheral: periph, ports:ports)
                 connectedDevices[deviceId] = device
                 manager.stopScan()
                 manager.connect(periph, options: nil)
+                // タイムアウト: 期限内に didConnect → characteristic 発見が起きなければ
+                // connect を諦め、失敗を返し、電源 OFF のデバイスは一覧からも除く。
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self = self else { return }
+                    print("BLE connect timeout \(deviceId)")
+                    self.manager.cancelPeripheralConnection(periph)
+                    self.bleLock.lock()
+                    self.discoveredDevices.remove(periph)
+                    self.bleLastSeen[deviceId] = nil
+                    self.bleLock.unlock()
+                    self.resolveBLEConnect(deviceId, error: FlutterError(code: "CONNECTTIMEOUT", message: "BLE connect timed out", details: deviceId))
+                    self.resumeBLEScan()
+                }
+                bleConnectTimeouts[deviceId] = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + bleConnectTimeoutSeconds, execute: work)
             } else {
-                print("error connecting to device \(deviceId) [\(type)]")
+                // 一覧に無い (既に消えた) → 即失敗を返してハングを防ぐ
+                print("error connecting to device \(deviceId) [\(type)] (not found)")
+                if let result = ongoingConnections[deviceId] {
+                    ongoingConnections.removeValue(forKey: deviceId)
+                    result(FlutterError(code: "CONNECTERROR", message: "device not found", details: deviceId))
+                }
             }
         } else if type == "own-virtual" {
             let device = ownVirtualDevices.first { device in
@@ -365,7 +412,33 @@ public class SwiftFlutterMidiCommandPlugin: NSObject, CBCentralManagerDelegate, 
             }
         }
     }
-    
+
+    // BLE connect の完了/失敗/タイムアウトを一元処理する。成功は error==nil。
+    // 常に main queue で dict を触り、delegate (background) との競合を避ける。
+    // ongoingConnections の除去が二重解決のガードを兼ねる。
+    func resolveBLEConnect(_ deviceId: String, error: FlutterError?) {
+        let body = { [weak self] in
+            guard let self = self else { return }
+            self.bleConnectTimeouts[deviceId]?.cancel()
+            self.bleConnectTimeouts.removeValue(forKey: deviceId)
+            if let result = self.ongoingConnections[deviceId] {
+                self.ongoingConnections.removeValue(forKey: deviceId)
+                result(error)
+            }
+        }
+        if Thread.isMainThread { body() } else { DispatchQueue.main.async(execute: body) }
+    }
+
+    // connect 失敗/タイムアウト後にスキャンを再開する (一覧を生かし続ける)。
+    func resumeBLEScan() {
+        let body = { [weak self] in
+            guard let self = self, self.manager?.state == .poweredOn else { return }
+            let serviceList = [CBUUID(string: "03B80E5A-EDE8-4B33-A751-6CE34EC4C700")]
+            self.manager.scanForPeripherals(withServices: serviceList, options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
+        }
+        if Thread.isMainThread { body() } else { DispatchQueue.main.async(execute: body) }
+    }
+
     func disconnectDevice(deviceId:String) {
         let device = connectedDevices[deviceId]
         print("disconnect \(String(describing: device)) for id \(deviceId)")
@@ -557,7 +630,24 @@ public class SwiftFlutterMidiCommandPlugin: NSObject, CBCentralManagerDelegate, 
         // ######
         // BLE
         // ######
-        
+
+        // 広告が一定時間途切れた (電源 OFF 等) BLE デバイスを一覧から除く。
+        // 接続中のものは advertising しないので除外対象にしない。lastSeen が未記録の
+        // エントリは (直近 didDiscover 由来のはずだが) 念のため残す。
+        bleLock.lock()
+        let staleNow = Date()
+        let stalePeripherals = discoveredDevices.filter { p in
+            let pid = p.identifier.uuidString
+            if connectedDevices[pid] != nil { return false }
+            guard let seen = bleLastSeen[pid] else { return false }
+            return staleNow.timeIntervalSince(seen) > bleStaleSeconds
+        }
+        for p in stalePeripherals {
+            discoveredDevices.remove(p)
+            bleLastSeen[p.identifier.uuidString] = nil
+        }
+        bleLock.unlock()
+
         for periph:CBPeripheral in discoveredDevices {
             let id = periph.identifier.uuidString
             devices.append([
@@ -895,9 +985,16 @@ public class SwiftFlutterMidiCommandPlugin: NSObject, CBCentralManagerDelegate, 
     }
     
     public func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral, advertisementData: [String : Any], rssi RSSI: NSNumber) {
-        print("central didDiscover \(peripheral)")
-        if !discoveredDevices.contains(peripheral) {
-            discoveredDevices.insert(peripheral)
+        // allowDuplicates=true なので毎広告で発火する。lastSeen を更新しつつ、
+        // 新規デバイスのときだけ "deviceAppeared" を出す (既知なら出さない = 無駄な
+        // 再スキャンループを防ぐ)。
+        bleLock.lock()
+        bleLastSeen[peripheral.identifier.uuidString] = Date()
+        let isNew = !discoveredDevices.contains(peripheral)
+        if isNew { discoveredDevices.insert(peripheral) }
+        bleLock.unlock()
+        if isNew {
+            print("central didDiscover (new) \(peripheral)")
             updateSetupState(data: "deviceAppeared")
         }
     }
@@ -909,9 +1006,12 @@ public class SwiftFlutterMidiCommandPlugin: NSObject, CBCentralManagerDelegate, 
     
     public func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
         print("central did fail to connect state \(peripheral) \(String(describing: error?.localizedDescription))")
-        
+        let deviceId = peripheral.identifier.uuidString
+        connectedDevices.removeValue(forKey: deviceId)
         updateSetupState(data: "connectionFailed")
-        connectedDevices.removeValue(forKey: peripheral.identifier.uuidString)
+        // 保留中の connect を失敗で解決してハングを防ぎ、スキャンを再開する。
+        resolveBLEConnect(deviceId, error: FlutterError(code: "CONNECTERROR", message: "did fail to connect", details: deviceId))
+        resumeBLEScan()
     }
     
     public func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
