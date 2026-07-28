@@ -370,6 +370,10 @@ public class SwiftFlutterMidiCommandPlugin: NSObject, CBCentralManagerDelegate, 
                     guard let self = self else { return }
                     print("BLE connect timeout \(deviceId)")
                     self.manager.cancelPeripheralConnection(periph)
+                    // connectedDevices からも除く。残すと getDevices の
+                    // "no longer discoverable" セクションが一覧に再追加し続け、かつ
+                    // 次回接続が「Device already connected」ガードで即失敗する。
+                    self.connectedDevices.removeValue(forKey: deviceId)
                     self.bleLock.lock()
                     self.discoveredDevices.remove(periph)
                     self.bleLastSeen[deviceId] = nil
