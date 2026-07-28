@@ -50,6 +50,11 @@ class FlutterMidiCommandPlugin : FlutterPlugin, ActivityAware, MethodCallHandler
 
   private val PERMISSIONS_REQUEST_ACCESS_LOCATION = 95453 // arbitrary
   var discoveredDevices = mutableSetOf<BluetoothDevice>()
+  // address → 最後に広告を受信した時刻 (ms)。電源 OFF 等で広告が途切れた
+  // デバイスを一覧から除去 (プルーニング) するのに使う。既定スキャン
+  // (LOW_POWER) は報告間隔が長めなので stale 閾値は余裕を持たせる。
+  var discoveredLastSeen = mutableMapOf<String, Long>()
+  val bleStaleAfterMs = 12000L
   var ongoingConnections = mutableMapOf<String, Result>()
 
   var blManager:BluetoothManager? = null
@@ -442,6 +447,7 @@ class FlutterMidiCommandPlugin : FlutterPlugin, ActivityAware, MethodCallHandler
       super.onScanResult(callbackType, result)
       Log.d("FlutterMIDICommand", "onScanResult: ${result?.device?.address} - ${result?.device?.name}")
       result?.also {
+        discoveredLastSeen[it.device.address] = System.currentTimeMillis()
         if (!discoveredDevices.contains(it.device)) {
           discoveredDevices.add(it.device)
           setupStreamHandler.send("deviceAppeared")
@@ -548,6 +554,17 @@ class FlutterMidiCommandPlugin : FlutterPlugin, ActivityAware, MethodCallHandler
           "outputs" to listOf(mapOf("id" to 0, "connected" to false))
         )
       }
+    }
+
+    // 電源 OFF 等で広告が途切れて久しい BLE デバイスを一覧から除く。
+    // 接続中のものは advertising しないので除外対象にしない。
+    val nowMs = System.currentTimeMillis()
+    discoveredDevices.removeIf { dev ->
+      if (connectedDevices.contains(dev.address)) return@removeIf false
+      val seen = discoveredLastSeen[dev.address] ?: return@removeIf false
+      val stale = nowMs - seen > bleStaleAfterMs
+      if (stale) discoveredLastSeen.remove(dev.address)
+      stale
     }
 
     // Discovered BLE devices
