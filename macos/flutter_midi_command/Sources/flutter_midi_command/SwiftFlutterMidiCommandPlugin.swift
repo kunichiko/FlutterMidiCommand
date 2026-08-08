@@ -281,14 +281,13 @@ public class SwiftFlutterMidiCommandPlugin: NSObject, CBCentralManagerDelegate, 
             if let deviceInfo = call.arguments as? Dictionary<String, Any> {
                 if let deviceId = deviceInfo["id"] as? String {
                     disconnectDevice(deviceId: deviceId)
+                    result(nil)
                 } else {
                     result(FlutterError.init(code: "MESSAGEERROR", message: "No device Id", details: call.arguments))
                 }
-                result(nil)
             } else {
                 result(FlutterError.init(code: "MESSAGEERROR", message: "Could not parse device id", details: call.arguments))
             }
-            result(nil)
             break
             
         case "sendData":
@@ -400,7 +399,9 @@ public class SwiftFlutterMidiCommandPlugin: NSObject, CBCentralManagerDelegate, 
                 connectedDevices[device.id] = device
                 (device as ConnectedOwnVirtualDevice).isConnected = true
                 updateSetupState(data: "deviceConnected")
-                if let result = ongoingConnections[deviceId] {
+                // BLE 側 (resolveBLEConnect) と同じく、返す前に登録簿から外す。
+                // 残すと以降の connect が古い result を掴んで二重応答になり得る。
+                if let result = ongoingConnections.removeValue(forKey: deviceId) {
                     result(nil)
                 }
             }
@@ -411,7 +412,8 @@ public class SwiftFlutterMidiCommandPlugin: NSObject, CBCentralManagerDelegate, 
             print("connected to \(device) \(deviceId)")
             connectedDevices[deviceId] = device
             updateSetupState(data: "deviceConnected")
-            if let result = ongoingConnections[deviceId] {
+            // 同上 (own-virtual 側のコメント参照)
+            if let result = ongoingConnections.removeValue(forKey: deviceId) {
                 result(nil)
             }
         }
